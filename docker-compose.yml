@@ -1,0 +1,126 @@
+version: '3.8'
+
+services:
+  # ---------------------------------------------------------
+  # Nginx Load Balancer (Entry Point)
+  # ---------------------------------------------------------
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - router
+    networks:
+      - default
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+
+  # ---------------------------------------------------------
+  # FastAPI Shard Router
+  # ---------------------------------------------------------
+  router:
+    build:
+      context: ./router
+    ports:
+      - "8000:8000"
+    environment:
+      - PGBOUNCER_HOST=pgbouncer
+      - PGBOUNCER_PORT=6432
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - REDIS_URL=redis://redis:6379
+      - CACHE_TTL=300
+      - INITIAL_SHARDS=[{"id":0,"db":"shard_0"},{"id":1,"db":"shard_1"}]
+    depends_on:
+      - redis
+      - pgbouncer
+    networks:
+      - default
+
+  # ---------------------------------------------------------
+  # Redis Cache
+  # ---------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - default
+
+  # ---------------------------------------------------------
+  # PgBouncer (Connection Pooling)
+  # ---------------------------------------------------------
+  pgbouncer:
+    build:
+      context: ./pgbouncer
+    ports:
+      - "6432:6432"
+    depends_on:
+      - shard-1
+      - shard-2
+    networks:
+      - default
+
+  # ---------------------------------------------------------
+  # Auto Provisioner (Background Monitor)
+  # ---------------------------------------------------------
+  provisioner:
+    build:
+      context: ./provisioner
+    environment:
+      - PGBOUNCER_HOST=pgbouncer
+      - PGBOUNCER_PORT=6432
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POLL_INTERVAL=30
+      - CONN_THRESHOLD_PCT=80
+      - LATENCY_THRESHOLD_MS=500
+      - DOCKER_NETWORK=shardn_default
+      - SHARD_DBS=["shard_0","shard_1"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - pgbouncer
+    networks:
+      - default
+
+  # ---------------------------------------------------------
+  # Database Shard 1 (id: 0)
+  # ---------------------------------------------------------
+  shard-1:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=sharddb
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    networks:
+      - default
+
+  # ---------------------------------------------------------
+  # Database Shard 2 (id: 1)
+  # ---------------------------------------------------------
+  shard-2:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=sharddb
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+    ports:
+      - "5434:5432"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    networks:
+      - default
+
+networks:
+  default:
+    name: shardn_default
